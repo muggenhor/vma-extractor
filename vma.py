@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import hashlib
 import os
 import pathlib
 import struct
 import sys
+
+from fcntl import ioctl
+
+
+_FICLONERANGE = 0x4020940d
+_FILE_CLONE_RANGE_T = struct.Struct("=qQQQ")
+
+def file_clone_range(src_fd: int, dst_fd: int, length: int, *, src_offset: int, dst_offset: int):
+    try:
+        ioctl(dst_fd, _FICLONERANGE, _FILE_CLONE_RANGE_T.pack(src_fd, src_offset, length, dst_offset))
+    except OSError as e:
+        if not e.errno in (errno.EXDEV, errno.EBADF, errno.EOPNOTSUPP):
+            raise
+        raise NotImplementedError("cloning data ranges from <src_fd> to <dst_fd> doesn't appear to be supported") from e
 
 
 class VmaHeader():
@@ -251,15 +266,20 @@ def extract(fo, args):
     try:
         for dev_id, dev_info in vma_header.dev_info.items():
             if args.verbose: print(dev_info.name, file=sys.stderr)
-            device_fos[dev_id] = open(os.path.join(args.destination, dev_info.name), 'wb')
+            device_fos[dev_id] = open(os.path.join(args.destination, dev_info.name), 'wb', buffering=0)
             device_fos[dev_id].truncate(dev_info.device_size)
 
         if args.verbose: print('this may take a while...', file=sys.stderr)
 
+        # Assume src file supports cloning to dst until the first error proves otherwise
+        src_supports_clone = True
+
+        inpos = vma_header.header_size
         while True:
             # when there is data to read at this point, we can safely expect a full
             # extent header with additional clusters
             extent_header = fo.read(VmaExtentHeader.TYPE_SIZE)
+            inpos += len(extent_header)
             if len(extent_header) < VmaExtentHeader.TYPE_SIZE and extent_header == b'\0' * len(extent_header):
                 # EOF with optional padding
                 break
@@ -280,12 +300,45 @@ def extract(fo, args):
                 cluster_pos = device_fo.seek(blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE, os.SEEK_SET)
                 assert cluster_pos < vma_header.dev_info[blockinfo.dev_id].device_size
 
-                for i in range(16):
-                    # a 2-bytes wide bitmask indicates 4k blocks with only zeros
-                    if (1 << i) & blockinfo.mask:
-                        device_fo.write(fo.read(4096))
+                BLOCK_SIZE = 4096
+                CLONE_ALIGNMENT = 4096
+                i = 0
+                while i < 16:
+                    # bitmask indicating for each block in this cluster whether it's got data allocated
+                    # if it doesn't it's all zeroes instead and can be sparse
+
+                    # merge blocks to copy for significant performance bump
+                    j = i
+                    while j < 16 and (1 << j) & blockinfo.mask:
+                        j += 1
+                    alloc_count = j - i
+
+                    copy_size = alloc_count * BLOCK_SIZE
+                    may_clone = inpos % CLONE_ALIGNMENT == 0 and copy_size % CLONE_ALIGNMENT == 0
+
+                    if copy_size:
+                        if src_supports_clone and may_clone:
+                            # when source range is properly aligned attempt to clone it instead of
+                            # copying it, this is both faster and saves a *lot* on disk space
+                            try:
+                                file_clone_range(src_fd=fo.fileno(), dst_fd=device_fo.fileno(), length=copy_size, src_offset=inpos, dst_offset=device_fo.tell())
+                            except NotImplementedError:
+                                src_supports_clone = False
+                            else:
+                                fo.seek(copy_size, os.SEEK_CUR)
+                                device_fo.seek(copy_size, os.SEEK_CUR)
+                        # purposefully NOT using 'else' to also function as an error fallback for above
+                        if not (src_supports_clone and may_clone):
+                            blocks = fo.read(copy_size)
+                            assert len(blocks) == copy_size
+                            device_fo.write(blocks)
+                        inpos += copy_size
+
+                        i += alloc_count
                     else:
-                        device_fo.seek(4096, os.SEEK_CUR)
+                        device_fo.seek(BLOCK_SIZE, os.SEEK_CUR)
+
+                        i += 1
     finally:
         if args.verbose: print('closing file handles...', file=sys.stderr)
         for device_fo in device_fos.values():
