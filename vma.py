@@ -295,10 +295,11 @@ def extract(fo, args):
                 if blockinfo.dev_id == 0: continue
 
                 device_fo = device_fos[blockinfo.dev_id]
+                device_size = vma_header.dev_info[blockinfo.dev_id].device_size
 
                 # seek to start of new cluster
-                cluster_pos = device_fo.seek(blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE, os.SEEK_SET)
-                assert cluster_pos < vma_header.dev_info[blockinfo.dev_id].device_size
+                outpos = blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE
+                assert outpos < device_size
 
                 BLOCK_SIZE = 4096
                 CLONE_ALIGNMENT = 4096
@@ -321,22 +322,22 @@ def extract(fo, args):
                             # when source range is properly aligned attempt to clone it instead of
                             # copying it, this is both faster and saves a *lot* on disk space
                             try:
-                                file_clone_range(src_fd=fo.fileno(), dst_fd=device_fo.fileno(), length=copy_size, src_offset=inpos, dst_offset=device_fo.tell())
+                                file_clone_range(src_fd=fo.fileno(), dst_fd=device_fo.fileno(), length=copy_size, src_offset=inpos, dst_offset=outpos)
                             except NotImplementedError:
                                 src_supports_clone = False
                             else:
                                 fo.seek(copy_size, os.SEEK_CUR)
-                                device_fo.seek(copy_size, os.SEEK_CUR)
                         # purposefully NOT using 'else' to also function as an error fallback for above
                         if not (src_supports_clone and may_clone):
                             blocks = fo.read(copy_size)
                             assert len(blocks) == copy_size
-                            device_fo.write(blocks)
+                            os.pwrite(device_fo.fileno(), blocks, outpos)
                         inpos += copy_size
+                        outpos += copy_size
 
                         i += alloc_count
                     else:
-                        device_fo.seek(BLOCK_SIZE, os.SEEK_CUR)
+                        outpos += BLOCK_SIZE
 
                         i += 1
     finally:
