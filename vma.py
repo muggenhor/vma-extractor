@@ -259,73 +259,74 @@ def extract(fo, args):
     # open file handlers for all devices within the VMA
     # so we can easily append data to arbitrary devices
     device_fos = {}
-    for dev_id, dev_info in enumerate(vma_header.dev_info):
-        if dev_info.device_size > 0:
-            if args.verbose: print(dev_info.get_name(), file=sys.stderr)
-            device_fos[dev_id] = open(os.path.join(args.destination, dev_info.get_name()), 'wb')
+    try:
+        for dev_id, dev_info in enumerate(vma_header.dev_info):
+            if dev_info.device_size > 0:
+                if args.verbose: print(dev_info.get_name(), file=sys.stderr)
+                device_fos[dev_id] = open(os.path.join(args.destination, dev_info.get_name()), 'wb')
 
-    if args.verbose: print('this may take a while...', file=sys.stderr)
+        if args.verbose: print('this may take a while...', file=sys.stderr)
 
-    # used for sanity checking
-    cluster_num_prev = -1
+        # used for sanity checking
+        cluster_num_prev = -1
 
-    while(fo.tell() < filesize):
-        # when there is data to read at this point, we can safely expect a full
-        # extent header with additional clusters
-        extent_header = VmaExtentHeader(fo, vma_header, args.skip_hash)
-        assert vma_header.uuid == extent_header.uuid
+        while(fo.tell() < filesize):
+            # when there is data to read at this point, we can safely expect a full
+            # extent header with additional clusters
+            extent_header = VmaExtentHeader(fo, vma_header, args.skip_hash)
+            assert vma_header.uuid == extent_header.uuid
 
-        # check the md5 checksum given in the header with the value calculated from
-        # the file
-        if extent_header.generated_md5sum is not None:
-            assert extent_header.md5sum == extent_header.generated_md5sum
+            # check the md5 checksum given in the header with the value calculated from
+            # the file
+            if extent_header.generated_md5sum is not None:
+                assert extent_header.md5sum == extent_header.generated_md5sum
 
-        for blockinfo in extent_header.blockinfo:
-            if blockinfo.dev_id == 0: continue
+            for blockinfo in extent_header.blockinfo:
+                if blockinfo.dev_id == 0: continue
 
-            device_fo = device_fos[blockinfo.dev_id]
+                device_fo = device_fos[blockinfo.dev_id]
 
-            # non-sequential clusters encountered, handle this case
-            if blockinfo.cluster_num != cluster_num_prev + 1:
-                if args.verbose: print('non sequential cluster encountered...', file=sys.stderr)
+                # non-sequential clusters encountered, handle this case
+                if blockinfo.cluster_num != cluster_num_prev + 1:
+                    if args.verbose: print('non sequential cluster encountered...', file=sys.stderr)
 
-                cluster_pos = blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE
-                if blockinfo.cluster_num > cluster_num_prev:
-                    # special case: cluster num is larger than current,
-                    # seek forward into file AND, if needed, fill missing size
-                    # with zeros
-                    device_fo.seek(0, os.SEEK_END)
-                    written_size = device_fo.tell()
+                    cluster_pos = blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE
+                    if blockinfo.cluster_num > cluster_num_prev:
+                        # special case: cluster num is larger than current,
+                        # seek forward into file AND, if needed, fill missing size
+                        # with zeros
+                        device_fo.seek(0, os.SEEK_END)
+                        written_size = device_fo.tell()
 
-                    if written_size < cluster_pos:
-                        # add padding for missing clusters
-                        if args.verbose:
-                            print(f'{blockinfo.cluster_num}', file=sys.stderr)
-                            print(f'adding {cluster_pos - written_size} bytes'
-                                 + 'of padding...', file=sys.stderr)
+                        if written_size < cluster_pos:
+                            # add padding for missing clusters
+                            if args.verbose:
+                                print(f'{blockinfo.cluster_num}', file=sys.stderr)
+                                print(f'adding {cluster_pos - written_size} bytes'
+                                     + 'of padding...', file=sys.stderr)
 
-                        # write padding in chucks of 4096 bytes to avoid
-                        # memory errors
-                        padding = cluster_pos - written_size
-                        while padding > 0:
-                            device_fo.write(b'\0' * min(padding, 4096))
-                            padding -= 4096
+                            # write padding in chucks of 4096 bytes to avoid
+                            # memory errors
+                            padding = cluster_pos - written_size
+                            while padding > 0:
+                                device_fo.write(b'\0' * min(padding, 4096))
+                                padding -= 4096
 
-                # seek to start of new cluster
-                device_fo.seek(cluster_pos, os.SEEK_SET)
+                    # seek to start of new cluster
+                    device_fo.seek(cluster_pos, os.SEEK_SET)
 
-            cluster_num_prev = blockinfo.cluster_num
+                cluster_num_prev = blockinfo.cluster_num
 
-            for i in range(16):
-                # a 2-bytes wide bitmask indicates 4k blocks with only zeros
-                if (1 << i) & blockinfo.mask:
-                    device_fo.write(fo.read(4096))
-                else:
-                    device_fo.write(b'\0' * 4096)
-
-    if args.verbose: print('closing file handles...', file=sys.stderr)
-    for device_fo in device_fos.values():
-        device_fo.close()
+                for i in range(16):
+                    # a 2-bytes wide bitmask indicates 4k blocks with only zeros
+                    if (1 << i) & blockinfo.mask:
+                        device_fo.write(fo.read(4096))
+                    else:
+                        device_fo.write(b'\0' * 4096)
+    finally:
+        if args.verbose: print('closing file handles...', file=sys.stderr)
+        for device_fo in device_fos.values():
+            device_fo.close()
 
     if args.verbose: print('done', file=sys.stderr)
 
