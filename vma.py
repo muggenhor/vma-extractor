@@ -215,7 +215,7 @@ def extract_configs(fo, args, vma_header):
     terminated.
     """
 
-    if args.verbose: print('extracting configs...')
+    if args.verbose: print('extracting configs...', file=sys.stderr)
 
     for i in range(256):
         if vma_header.config_names[i] == 0: continue
@@ -223,14 +223,14 @@ def extract_configs(fo, args, vma_header):
         # interpret filename as a null-terminated utf-8 string
         config_name = config_name.split(b'\0')[0].decode('utf-8')
 
-        if args.verbose: print(f'{config_name}...', end='')
+        if args.verbose: print(f'{config_name}...', end='', file=sys.stderr)
 
         config_data = vma_header.blob_buffer[vma_header.config_data[i]].data
 
         with open(os.path.join(args.destination, config_name), 'wb') as config_fo:
             config_fo.write(config_data)
 
-        if args.verbose: print(' OK')
+        if args.verbose: print(' OK', file=sys.stderr)
 
 
 def extract(fo, args):
@@ -253,17 +253,17 @@ def extract(fo, args):
     # make sure we are back at the end of the header
     fo.seek(vma_header.header_size, os.SEEK_SET)
 
-    if args.verbose: print('extracting devices...')
+    if args.verbose: print('extracting devices...', file=sys.stderr)
 
     # open file handlers for all devices within the VMA
     # so we can easily append data to arbitrary devices
     device_fos = {}
     for dev_id, dev_info in enumerate(vma_header.dev_info):
         if dev_info.device_size > 0:
-            if args.verbose: print(dev_info.get_name())
+            if args.verbose: print(dev_info.get_name(), file=sys.stderr)
             device_fos[dev_id] = open(os.path.join(args.destination, dev_info.get_name()), 'wb')
 
-    if args.verbose: print('this may take a while...')
+    if args.verbose: print('this may take a while...', file=sys.stderr)
 
     # used for sanity checking
     cluster_num_prev = -1
@@ -286,7 +286,7 @@ def extract(fo, args):
 
             # non-sequential clusters encountered, handle this case
             if blockinfo.cluster_num != cluster_num_prev + 1:
-                if args.verbose: print('non sequential cluster encountered...')
+                if args.verbose: print('non sequential cluster encountered...', file=sys.stderr)
 
                 cluster_pos = blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE
                 if blockinfo.cluster_num > cluster_num_prev:
@@ -299,9 +299,9 @@ def extract(fo, args):
                     if written_size < cluster_pos:
                         # add padding for missing clusters
                         if args.verbose:
-                            print(f'{blockinfo.cluster_num}')
+                            print(f'{blockinfo.cluster_num}', file=sys.stderr)
                             print(f'adding {cluster_pos - written_size} bytes'
-                                 + 'of padding...')
+                                 + 'of padding...', file=sys.stderr)
 
                         # write padding in chucks of 4096 bytes to avoid
                         # memory errors
@@ -322,11 +322,11 @@ def extract(fo, args):
                 else:
                     device_fo.write(b'\0' * 4096)
 
-    if args.verbose: print('closing file handles...')
+    if args.verbose: print('closing file handles...', file=sys.stderr)
     for device_fo in device_fos.values():
         device_fo.close()
 
-    if args.verbose: print('done')
+    if args.verbose: print('done', file=sys.stderr)
 
 
 def main():
@@ -341,11 +341,11 @@ def main():
     args = parser.parse_args()
 
     if(not os.path.exists(args.filename)):
-        print('Error! Source file does not exist!')
+        print('Error! Source file does not exist!', file=sys.stderr)
         return 1
 
     if(os.path.exists(args.destination) and not args.force):
-        print('Error! Destination path exists!')
+        print('Error! Destination path exists!', file=sys.stderr)
         return 1
 
     with open(args.filename, 'rb') as fo:
