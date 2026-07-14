@@ -9,224 +9,221 @@ import sys
 
 class VmaHeader():
     def __init__(self, fo, skip_hash):
+        FIXED_SIZE_HEADER = 12288
+        data = fo.read(FIXED_SIZE_HEADER)
+        assert len(data) == FIXED_SIZE_HEADER, f"{len(data)} != {FIXED_SIZE_HEADER}"
+
         # 0 -  3:   magic
         #     VMA magic string ("VMA\x00")
-        magic = fo.read(4)
+        magic = data[0:4]
         assert magic == b'VMA\0'
 
         # 4 -  7:   version
         #     Version number (valid value is 1)
-        version = int.from_bytes(fo.read(4), 'big')
+        version = int.from_bytes(data[4:8], 'big')
         assert version == 1
 
         # 8 - 23:   uuid
         #     Unique ID, Same uuid is used to mark extents.
-        self.uuid = fo.read(16)
+        self.uuid = data[8:24]
 
         # 24 - 31:   ctime
         #     Backup time stamp (seconds since epoch)
-        self.ctime = int.from_bytes(fo.read(8), 'big')
+        self.ctime = int.from_bytes(data[24:32], 'big')
 
         # 32 - 47:   md5sum
         #     Header checksum (from byte 0 to header_size). This field
         #     is filled with zero to generate the checksum.
-        self.md5sum = fo.read(16)
+        self.md5sum = data[32:48]
 
         # 48 - 51:   blob_buffer_offset
         #     Start of blob buffer (multiple of 512)
-        self.blob_buffer_offset = int.from_bytes(fo.read(4), 'big')
+        self.blob_buffer_offset = int.from_bytes(data[48:52], 'big')
+        assert self.blob_buffer_offset % 512 == 0
 
         # 52 - 55:   blob_buffer_size
-        #     Size of blob buffer (multiple of 512)
-        self.blob_buffer_size = int.from_bytes(fo.read(4), 'big')
+        #     Size of blob buffer
+        self.blob_buffer_size = int.from_bytes(data[52:56], 'big')
 
         # 56 - 59:   header_size
         #     Overall size of this header (multiple of 512)
-        self.header_size = int.from_bytes(fo.read(4), 'big')
+        self.header_size = int.from_bytes(data[56:60], 'big')
+
+        assert self.header_size % 512 == 0
+        assert self.header_size > FIXED_SIZE_HEADER
+        data += fo.read(self.header_size - len(data))
+        assert len(data) == self.header_size, f"{len(data)} != {self.header_size}"
+
+        # 12288 - header_size: Blob buffer (read before preceding fields because those refer to this buffer)
+        blob_buffer = memoryview(data)[self.blob_buffer_offset : self.blob_buffer_offset + self.blob_buffer_size]
+        assert len(blob_buffer) == self.blob_buffer_size, f"{len(blob_buffer_size)} != {self.blob_buffer_size}"
+
+        # There's a single padding byte at the beginning of the blob buffer
+        # to ensure blob indexes are never zero
+        blob_pos = 1
+        # since byte-wise offsets are used to address the blob buffer, the
+        # blob metadata is stored in a hashmap, with the offsets as the keys
+        blobs = {}
+        while blob_pos < len(blob_buffer):
+            # the size of a blob is a two-byte int in LITTLE endian
+            # source: original c code of vma-reader
+            #    uint32_t size = vmar->head_data[bstart] +
+            #        (vmar->head_data[bstart+1] << 8);
+            BLOB_SIZE_FIELD_SIZE = 2
+            assert len(blob_buffer) >= blob_pos + BLOB_SIZE_FIELD_SIZE
+
+            blob_offset = blob_pos
+            blob_size = int.from_bytes(blob_buffer[blob_pos : blob_pos + BLOB_SIZE_FIELD_SIZE], 'little')
+            blob_pos += BLOB_SIZE_FIELD_SIZE
+
+            assert len(blob_buffer) >= blob_pos + blob_size
+            blobs[blob_offset] = blob_buffer[blob_pos : blob_pos + blob_size]
+            blob_pos += blob_size
 
         # 60 - 2043: reserved
-        fo.seek(1984, os.SEEK_CUR)
 
         # 2044 - 3067: uint32_t config_names[256]
         #     Offsets into blob_buffer table
-        self.config_names = []
-        for i in range(256):
-            self.config_names.append(int.from_bytes(fo.read(4), 'big'))
-
         # 3068 - 4091: uint32_t config_data[256]
         #     Offsets into blob_buffer table
-        self.config_data = []
+        UINT32_SIZE = 4
+        NAME_START = 2044
+        DATA_START = 3068
+        self.config = {}
         for i in range(256):
-            self.config_data.append(int.from_bytes(fo.read(4), 'big'))
+            # Configs in VMA are composed of two blobs. One specifies the config's
+            # filename and the other contains the config's content.
+            # The filename seems to be a null-terminated string, while the content is not
+            # terminated.
+
+            name_idx = int.from_bytes(data[NAME_START + UINT32_SIZE*i: NAME_START + UINT32_SIZE*(i+1)], 'big')
+            data_idx = int.from_bytes(data[DATA_START + UINT32_SIZE*i: DATA_START + UINT32_SIZE*(i+1)], 'big')
+            if name_idx == 0:
+                continue
+
+            name_idx = bytes(blobs[name_idx])
+            # interpret filename as a null-terminated utf-8 string
+            name_idx = name_idx.split(b'\0')[0].decode('utf-8')
+
+            self.config[name_idx] = bytes(blobs[data_idx])
 
         # 4092 - 4095: reserved
-        fo.seek(4, os.SEEK_CUR)
 
         # 4096 - 12287: VmaDeviceInfoHeader dev_info[256]
         #     The offset in this table is used as 'dev_id' inside
         #     the data streams.
-        self.dev_info = []
-        for i in range(256):
-            self.dev_info.append(VmaDeviceInfoHeader(fo, self))
-
-        # 12288 - header_size: Blob buffer
-
-        # the blob buffer layout is very odd. there appears to be an additional
-        # byte of padding at the beginning
-        fo.seek(1, os.SEEK_CUR)
-        # since byte-wise offsets are used to address the blob buffer, the
-        # blob metadata is stored in a hashmap, with the offsets as the keys
-        self.blob_buffer = {}
-        blob_buffer_current_offset = 1
-        while(fo.tell() < self.blob_buffer_offset + self.blob_buffer_size):
-            self.blob_buffer[blob_buffer_current_offset] = Blob(fo)
-            blob_buffer_current_offset = fo.tell() - self.blob_buffer_offset
-
-        # make sure the file object points at the end of the vma header
-        fo.seek(self.header_size, os.SEEK_SET)
+        self.dev_info = {}
+        DEV_START = 4096
+        for dev_id, offset in enumerate(range(DEV_START, DEV_START + 256*VmaDeviceInfoHeader.TYPE_SIZE, VmaDeviceInfoHeader.TYPE_SIZE)):
+            dev_info = VmaDeviceInfoHeader(data[offset : offset + VmaDeviceInfoHeader.TYPE_SIZE], blobs)
+            if dev_info.device_size <= 0:
+                continue
+            self.dev_info[dev_id] = dev_info
 
         # reread the header and generate a md5 checksum of the data
         if skip_hash:
             self.generated_md5sum = None
         else:
-            self.generated_md5sum = self.__gen_md5sum(fo)
-
-
-    def __gen_md5sum(self, fo):
-        p = fo.tell()
-        fo.seek(0, os.SEEK_SET)
-        h = hashlib.md5()
-
-        data = fo.read(self.header_size)
-        data = data[:32] + b'\0' * 16 + data[48:]
-        h.update(data)
-
-        fo.seek(p, os.SEEK_SET)
-        return h.digest()
+            h = hashlib.md5()
+            h.update(data[:32])
+            h.update(b'\0' * 16)
+            h.update(data[48:])
+            self.generated_md5sum = h.digest()
 
 
 class VmaDeviceInfoHeader():
-    def __init__(self, fo, vma_header):
-        self.__vma_header = vma_header
+    TYPE_SIZE = 32
+
+    def __init__(self, data, blob_buffer):
+        assert len(data) == self.TYPE_SIZE, f"{len(data)} != {self.TYPE_SIZE}"
 
         # 0 -  3:   devive name (offsets into blob_buffer table)
-        self.device_name = int.from_bytes(fo.read(4), 'big')
+        self.device_name = int.from_bytes(data[0:4], 'big')
 
         # 4 -  7:   reserved
-        fo.seek(4, os.SEEK_CUR)
 
         # 8 - 15:   device size in bytes
-        self.device_size = int.from_bytes(fo.read(8), 'big')
+        self.device_size = int.from_bytes(data[8:16], 'big')
 
         # 16 - 31:   reserved
-        fo.seek(16, os.SEEK_CUR)
 
-
-    def get_name(self):
-        name = self.__vma_header.blob_buffer[self.device_name].data
-        return name.split(b'\0')[0].decode('utf-8')
+        # post processing
+        if self.device_name == 0:
+            self.name = None
+        else:
+            name = bytes(blob_buffer[self.device_name])
+            self.name = name.split(b'\0')[0].decode('utf-8')
 
 
 class VmaExtentHeader():
-    def __init__(self, fo, vma_header, skip_hash):
-        self.pos_start = fo.tell()
+    TYPE_SIZE = 512
+
+    def __init__(self, data, vma_header, skip_hash):
+        assert len(data) == self.TYPE_SIZE, f"{len(data)} != {self.TYPE_SIZE}"
 
         # 0 -  3:   magic
         #     VMA extent magic string ("VMAE")
-        magic = fo.read(4)
+        magic = data[0:4]
         assert magic == b'VMAE'
 
         # 4 -  5:   reserved
-        fo.seek(2, os.SEEK_CUR)
 
         # 6 -  7:   block_count
         #     Overall number of contained 4K block
-        self.block_count = int.from_bytes(fo.read(2), 'big')
+        self.block_count = int.from_bytes(data[6:8], 'big')
 
         # 8 - 23:   uuid
         #     Unique ID, Same uuid as used in the VMA header.
-        self.uuid = fo.read(16)
+        self.uuid = data[8:24]
 
         # 24 - 39:   md5sum
         #     Header checksum (from byte 0 to header_size). This field
         #     is filled with zero to generate the checksum.
-        self.md5sum = fo.read(16)
+        self.md5sum = data[24:40]
 
         # 40 - 511:   blockinfo[59]
         self.blockinfo = []
-        for i in range(59):
-            self.blockinfo.append(Blockinfo(fo, vma_header))
-
-        self.pos_end = fo.tell()
+        BLOCK_START = 40
+        for i in range(BLOCK_START, BLOCK_START + 59*Blockinfo.TYPE_SIZE, Blockinfo.TYPE_SIZE):
+            self.blockinfo.append(Blockinfo(data[i : i + Blockinfo.TYPE_SIZE], vma_header))
 
         if skip_hash:
             self.generated_md5sum = None
         else:
-            self.generated_md5sum = self.__gen_md5sum(fo)
-
-
-    def __gen_md5sum(self, fo):
-        p = fo.tell()
-        fo.seek(self.pos_start, os.SEEK_SET)
-        h = hashlib.md5()
-
-        data = fo.read(self.pos_end - self.pos_start)
-        data = data[:24] + b'\0' * 16 + data[40:]
-        h.update(data)
-
-        fo.seek(p, os.SEEK_SET)
-        return h.digest()
-
-
-class Blob():
-    def __init__(self, fo):
-        # the size of a blob is a two-byte int in LITTLE endian
-        # source: original c code of vma-reader
-        #    uint32_t size = vmar->head_data[bstart] +
-        #        (vmar->head_data[bstart+1] << 8);
-        self.size = int.from_bytes(fo.read(2), 'little')
-        self.data = fo.read(self.size)
+            h = hashlib.md5()
+            h.update(data[0:24])
+            h.update(b'\0' * 16)
+            h.update(data[40:])
+            self.generated_md5sum = h.digest()
 
 
 class Blockinfo():
     CLUSTER_SIZE = 65536
+    TYPE_SIZE = 8
 
-    def __init__(self, fo, vma_header):
+    def __init__(self, data, vma_header):
+        assert len(data) == self.TYPE_SIZE, f"{len(data)} != {self.TYPE_SIZE}"
+
         self.__vma_header = vma_header
 
         # 0 - 1:   mask
-        self.mask = int.from_bytes(fo.read(2), 'big')
+        self.mask = int.from_bytes(data[0:2], 'big')
 
         # 2:   reserved
-        fo.seek(1, os.SEEK_CUR)
 
         # 3:   dev_id
         #    Device ID (offset into dev_info table)
-        self.dev_id = int.from_bytes(fo.read(1), 'big')
+        self.dev_id = int.from_bytes(data[3:4], 'big')
 
         # 4 - 7:   cluster_num
-        self.cluster_num = int.from_bytes(fo.read(4), 'big')
+        self.cluster_num = int.from_bytes(data[4:8], 'big')
 
 
-def extract_configs(fo, args, vma_header):
-    """
-    Configs in VMA are composed of two blobs. One specifies the config's
-    filename and the other contains the config's content.
-    The filename seems to be a null-terminated string, while the content is not
-    terminated.
-    """
-
+def extract_configs(args, vma_header):
     if args.verbose: print('extracting configs...', file=sys.stderr)
 
-    for i in range(256):
-        if vma_header.config_names[i] == 0: continue
-        config_name = vma_header.blob_buffer[vma_header.config_names[i]].data
-        # interpret filename as a null-terminated utf-8 string
-        config_name = config_name.split(b'\0')[0].decode('utf-8')
-
+    for config_name, config_data in vma_header.config.items():
         if args.verbose: print(f'{config_name}...', end='', file=sys.stderr)
-
-        config_data = vma_header.blob_buffer[vma_header.config_data[i]].data
 
         with open(os.path.join(args.destination, config_name), 'wb') as config_fo:
             config_fo.write(config_data)
@@ -237,10 +234,6 @@ def extract_configs(fo, args, vma_header):
 def extract(fo, args):
     os.makedirs(args.destination, exist_ok=True)
 
-    fo.seek(0, os.SEEK_END)
-    filesize = fo.tell()
-    fo.seek(0, os.SEEK_SET)
-
     vma_header = VmaHeader(fo, args.skip_hash)
 
     # check the md5 checksum given in the header with the value calculated from
@@ -248,11 +241,7 @@ def extract(fo, args):
     if vma_header.generated_md5sum is not None:
         assert vma_header.md5sum == vma_header.generated_md5sum
 
-    extract_configs(fo, args, vma_header)
-
-    # extract_configs may move the read head somewhere into the blob buffer
-    # make sure we are back at the end of the header
-    fo.seek(vma_header.header_size, os.SEEK_SET)
+    extract_configs(args, vma_header)
 
     if args.verbose: print('extracting devices...', file=sys.stderr)
 
@@ -260,18 +249,21 @@ def extract(fo, args):
     # so we can easily append data to arbitrary devices
     device_fos = {}
     try:
-        for dev_id, dev_info in enumerate(vma_header.dev_info):
-            if dev_info.device_size > 0:
-                if args.verbose: print(dev_info.get_name(), file=sys.stderr)
-                device_fos[dev_id] = open(os.path.join(args.destination, dev_info.get_name()), 'wb')
-                device_fos[dev_id].truncate(dev_info.device_size)
+        for dev_id, dev_info in vma_header.dev_info.items():
+            if args.verbose: print(dev_info.name, file=sys.stderr)
+            device_fos[dev_id] = open(os.path.join(args.destination, dev_info.name), 'wb')
+            device_fos[dev_id].truncate(dev_info.device_size)
 
         if args.verbose: print('this may take a while...', file=sys.stderr)
 
-        while(fo.tell() < filesize):
+        while True:
             # when there is data to read at this point, we can safely expect a full
             # extent header with additional clusters
-            extent_header = VmaExtentHeader(fo, vma_header, args.skip_hash)
+            extent_header = fo.read(VmaExtentHeader.TYPE_SIZE)
+            if len(extent_header) < VmaExtentHeader.TYPE_SIZE and extent_header == b'\0' * len(extent_header):
+                # EOF with optional padding
+                break
+            extent_header = VmaExtentHeader(extent_header, vma_header, args.skip_hash)
             assert vma_header.uuid == extent_header.uuid
 
             # check the md5 checksum given in the header with the value calculated from
