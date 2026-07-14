@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import os
-import sys
-import hashlib
-import struct
 import argparse
+import hashlib
+import os
+import pathlib
+import struct
+import sys
 
 
 class VmaHeader():
@@ -331,25 +332,32 @@ def extract(fo, args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('filename', type=str)
-    parser.add_argument('destination', type=str)
+    parser.add_argument('filename', type=str, help='VMA dump file to extract from')
+    parser.add_argument('destination', type=pathlib.Path, help='name of directory to create and extract to')
     parser.add_argument('-v', '--verbose', default=False, action='store_true')
     parser.add_argument('-f', '--force', default=False, action='store_true',
-            help='overwrite target file if it exists')
+            help='overwrite files in destination if they exist')
     parser.add_argument('--skip-hash', default=False, action='store_true',
             help='do not perform md5 checksum test of data')
     args = parser.parse_args()
 
-    if(not os.path.exists(args.filename)):
-        print('Error! Source file does not exist!', file=sys.stderr)
-        return 1
-
-    if(os.path.exists(args.destination) and not args.force):
+    if args.destination.exists() and not args.force:
         print('Error! Destination path exists!', file=sys.stderr)
         return 1
 
-    with open(args.filename, 'rb') as fo:
+    if args.filename == '-':
+        fo = sys.stdin.buffer
+    elif not os.path.exists(args.filename):
+        print(f'Error! Source file does not exist: {args.filename}!', file=sys.stderr)
+        return 1
+    else:
+        fo = open(args.filename, 'rb')
+
+    try:
         extract(fo, args)
+    finally:
+        if args.filename != '-':
+            fo.close()
 
     return 0
 
