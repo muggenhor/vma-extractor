@@ -264,11 +264,9 @@ def extract(fo, args):
             if dev_info.device_size > 0:
                 if args.verbose: print(dev_info.get_name(), file=sys.stderr)
                 device_fos[dev_id] = open(os.path.join(args.destination, dev_info.get_name()), 'wb')
+                device_fos[dev_id].truncate(dev_info.device_size)
 
         if args.verbose: print('this may take a while...', file=sys.stderr)
-
-        # used for sanity checking
-        cluster_num_prev = -1
 
         while(fo.tell() < filesize):
             # when there is data to read at this point, we can safely expect a full
@@ -286,43 +284,16 @@ def extract(fo, args):
 
                 device_fo = device_fos[blockinfo.dev_id]
 
-                # non-sequential clusters encountered, handle this case
-                if blockinfo.cluster_num != cluster_num_prev + 1:
-                    if args.verbose: print('non sequential cluster encountered...', file=sys.stderr)
-
-                    cluster_pos = blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE
-                    if blockinfo.cluster_num > cluster_num_prev:
-                        # special case: cluster num is larger than current,
-                        # seek forward into file AND, if needed, fill missing size
-                        # with zeros
-                        device_fo.seek(0, os.SEEK_END)
-                        written_size = device_fo.tell()
-
-                        if written_size < cluster_pos:
-                            # add padding for missing clusters
-                            if args.verbose:
-                                print(f'{blockinfo.cluster_num}', file=sys.stderr)
-                                print(f'adding {cluster_pos - written_size} bytes'
-                                     + 'of padding...', file=sys.stderr)
-
-                            # write padding in chucks of 4096 bytes to avoid
-                            # memory errors
-                            padding = cluster_pos - written_size
-                            while padding > 0:
-                                device_fo.write(b'\0' * min(padding, 4096))
-                                padding -= 4096
-
-                    # seek to start of new cluster
-                    device_fo.seek(cluster_pos, os.SEEK_SET)
-
-                cluster_num_prev = blockinfo.cluster_num
+                # seek to start of new cluster
+                cluster_pos = device_fo.seek(blockinfo.cluster_num * Blockinfo.CLUSTER_SIZE, os.SEEK_SET)
+                assert cluster_pos < vma_header.dev_info[blockinfo.dev_id].device_size
 
                 for i in range(16):
                     # a 2-bytes wide bitmask indicates 4k blocks with only zeros
                     if (1 << i) & blockinfo.mask:
                         device_fo.write(fo.read(4096))
                     else:
-                        device_fo.write(b'\0' * 4096)
+                        device_fo.seek(4096, os.SEEK_CUR)
     finally:
         if args.verbose: print('closing file handles...', file=sys.stderr)
         for device_fo in device_fos.values():
